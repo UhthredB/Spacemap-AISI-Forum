@@ -1,7 +1,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/posts-3%2C900-ff9500?style=flat-square&labelColor=0a0a0e" />
   <img src="https://img.shields.io/badge/clusters-98-7b5ea7?style=flat-square&labelColor=0a0a0e" />
-  <img src="https://img.shields.io/badge/edges-3%2C410-00bcd4?style=flat-square&labelColor=0a0a0e" />
+  <img src="https://img.shields.io/badge/edges-4%2C595-00bcd4?style=flat-square&labelColor=0a0a0e" />
   <img src="https://img.shields.io/badge/authors-647-4caf50?style=flat-square&labelColor=0a0a0e" />
 </p>
 
@@ -9,7 +9,7 @@
 
 ### Topologies of Alignment Thought
 
-An interactive 3D knowledge graph that maps the entire [AI Alignment Forum](https://www.alignmentforum.org) corpus — 3,900 posts spanning 2009–2025 — into a navigable, living topology. Fly through the landscape of AI safety research. See its shape. Understand its structure.
+An interactive 3D knowledge graph that maps the entire [AI Alignment Forum](https://www.alignmentforum.org) corpus — 3,900 posts spanning July 2009 – March 2026 — into a navigable, living topology. Fly through the landscape of AI safety research. See its shape. Understand its structure.
 
 > *"Reading 4,000 papers is impossible. Looking at a map is instant."*
 
@@ -30,7 +30,7 @@ But it's presented as a **chronological list**. A wall of titles. If you're new,
 Every post becomes a **glowing sphere** in 3D space. Posts about similar ideas cluster together — not by tags or categories, but by what they actually *mean* (via sentence embeddings). The result is an organic, emergent topology where:
 
 - **98 research clusters** self-organize from the embeddings
-- **3,410 similarity edges** connect posts that share deep conceptual overlap
+- **4,595 similarity edges** connect closely related posts, including 1,290 that bridge two clusters
 - **5 switchable topology views** let you see the data through different lenses
 - **Orange impulse particles** flow along edges like neural signals
 
@@ -54,20 +54,20 @@ Each topology rearranges all 3,900 nodes with a smooth 2-second GSAP transition.
 
 ## The Pipeline
 
-This project was built in six phases:
+This project was built in five phases:
 
 ### Phase 1 — Scraping
 `scrape_af.py` pulls post metadata from the Alignment Forum GraphQL API: titles, authors, dates, scores, tags, excerpts, word counts, comment counts. **3,900 posts** collected.
 
 ### Phase 2 — Embedding & Clustering
-`embed_cluster.py` generates 768-dimensional sentence embeddings using `all-MiniLM-L6-v2` (local, no API calls). UMAP reduces to 50 dimensions for clustering, then HDBSCAN identifies **98 natural clusters**. A separate 3D UMAP reduction provides the spatial coordinates for visualization.
+`embed_cluster.py` embeds each post (title + tags + first 400 characters) into 768 dimensions with `all-mpnet-base-v2`, running locally. A 3D UMAP reduction provides the spatial coordinates for visualization. It also runs a first HDBSCAN pass on the raw 768d vectors and names those clusters with **gpt-4o** (OpenAI API).
 
-`recluster.py` was a correction pass — the original pipeline mistakenly clustered on 3D coordinates instead of the full embedding space. The fix clusters on UMAP-50d embeddings, producing analytically accurate boundaries.
+`recluster.py` is a second clustering pass: UMAP reduces the embeddings to 50 dimensions, and HDBSCAN on that space finds **98 clusters**. Leftover noise points are assigned to their nearest cluster. This step is local, with no API calls.
+
+`name_clusters.py` then names the 98 clusters by sending the 15 top-scoring titles in each to **gpt-4o-mini** (OpenAI API).
 
 ### Phase 3 — Edge Computation
-`recompute_edges.py` computes pairwise cosine similarity on the full 768d embeddings and keeps edges above a **0.75 threshold** — yielding **3,410 edges**. Each edge connects posts that genuinely share ideas, not just surface keywords.
-
-`name_clusters.py` generates human-readable cluster names from the top tags and titles in each group — entirely local, no API costs.
+`recompute_edges.py` computes cosine similarity on the 768d embeddings across the whole corpus. Each post links to its **5 most similar posts** that score at least **0.75**. Edges go both ways, so a post that many others rank highly can have more than 5. The result is **4,595 edges**, and **1,290** of them connect posts in different clusters, linking 294 pairs of clusters. The first version, `generate_edges.py`, used a 0.65 threshold, only linked posts in the same cluster, and had **gpt-4o-mini** label 150 sample edges. 35 of those labels survived into the current edge set.
 
 ### Phase 4 — 3D Visualization
 `index.html` — a single-file Three.js application:
@@ -84,8 +84,22 @@ A left sidebar panel showing all 98 clusters with:
 - SVG temporal sparklines (posts/month over time)
 - Click-to-isolate with camera zoom to cluster centroid
 
-### Phase 6 — Verification
-18-point end-to-end test suite covering every feature: rendering, bloom, topologies, search, filters, tooltips, cluster isolation, and console health. All passed.
+### Re-running the pipeline
+
+The scripts pass data to each other through files. The order below is the one their inputs and outputs imply:
+
+```bash
+python scrape_af.py        # → af_posts_raw.json
+python embed_cluster.py    # → af_embeddings.npy, af_embeddings_3d.npy, af_posts_embedded.json, cluster_names.json  (needs OPENAI_API_KEY)
+python generate_edges.py   # → af_edges.json (0.65 threshold, 150 LLM labels)                                     (needs OPENAI_API_KEY)
+python recluster.py        # → af_labels.npy, af_posts_embedded.json, cluster_names.json
+python name_clusters.py    # → cluster_names.json, af_posts_embedded.json                                          (needs OPENAI_API_KEY)
+python recompute_edges.py  # → af_edges.json (0.75 threshold, keeps earlier labels)
+```
+
+`af_posts_raw.json` and the `.npy` files are gitignored, so you can't re-run the pipeline from a fresh clone. You would have to scrape again, and UMAP/HDBSCAN won't reproduce exactly the same clusters.
+
+Dependencies: `playwright`, `sentence-transformers`, `umap-learn`, `hdbscan`, `scikit-learn`, `numpy`, `openai`.
 
 ---
 
@@ -123,7 +137,7 @@ No build step. No npm install. No API keys. Just serve and open.
 ├── index.html                  # The entire visualization (single file)
 ├── GUIDE.md                    # Detailed user guide
 ├── af_posts_embedded.json      # 3,900 posts with 3D coords + clusters
-├── af_edges.json               # 3,410 similarity edges
+├── af_edges.json               # 4,595 similarity edges
 ├── cluster_names.json          # Human-readable cluster labels
 ├── lib/                        # Three.js r160 + GSAP (local ES modules)
 │   ├── three.module.js
@@ -132,11 +146,11 @@ No build step. No npm install. No API keys. Just serve and open.
 │   ├── postprocessing/         # Bloom pipeline
 │   └── shaders/                # Bloom shaders
 ├── scrape_af.py                # Phase 1: Scrape Alignment Forum
-├── embed_cluster.py            # Phase 2: Embed + cluster
-├── recluster.py                # Phase 2 fix: Re-cluster on full embeddings
-├── generate_edges.py           # Phase 3: Original edge generation
-├── recompute_edges.py          # Phase 3 fix: Recompute at 0.75 threshold
-└── name_clusters.py            # Cluster naming (local, no API)
+├── embed_cluster.py            # Phase 2: Embed + 3D UMAP + first-pass clusters (OpenAI naming)
+├── recluster.py                # Phase 2: Re-cluster on UMAP-50d embeddings
+├── name_clusters.py            # Phase 2: Name the final clusters (OpenAI gpt-4o-mini)
+├── generate_edges.py           # Phase 3: Original edge generation (0.65, OpenAI labels)
+└── recompute_edges.py          # Phase 3: Recompute at 0.75 threshold
 ```
 
 ---
@@ -145,10 +159,11 @@ No build step. No npm install. No API keys. Just serve and open.
 
 | Layer | Technology |
 |---|---|
-| Embeddings | `all-MiniLM-L6-v2` via `sentence-transformers` |
+| Embeddings | `all-mpnet-base-v2` (768d) via `sentence-transformers` |
 | Dimensionality reduction | UMAP (50d for clustering, 3d for viz) |
 | Clustering | HDBSCAN |
-| Similarity | Cosine similarity on 768d embeddings |
+| Cluster / edge labels | OpenAI gpt-4o-mini (gpt-4o for first-pass names) |
+| Similarity | Cosine similarity on 768d embeddings, top-5 neighbours ≥ 0.75 |
 | 3D rendering | Three.js r160 (ES modules, local) |
 | Post-processing | UnrealBloomPass |
 | Animations | GSAP |
@@ -160,9 +175,9 @@ No build step. No npm install. No API keys. Just serve and open.
 ## Features at a Glance
 
 - 🔮 **3,900 nodes** with bioluminescent cluster colors and bloom glow
-- 🕸️ **3,410 edges** with orange impulse particles flowing along them
+- 🕸️ **4,595 edges** with orange impulse particles flowing along them. Edges between two clusters fade from one cluster's color to the other's
 - 🔄 **5 topology views** with smooth 2s transitions
-- 🔍 **Search** with highlight/dim across titles, authors, and tags
+- 🔍 **Search** that highlights matches and dims everything else, across titles, authors, and tags
 - 📊 **Cluster Intelligence Panel** with sparklines, density, top authors
 - 🎯 **Click-to-isolate** any cluster with camera zoom
 - 📅 **Timeline scrubber** to watch the field grow chronologically
@@ -174,11 +189,11 @@ No build step. No npm install. No API keys. Just serve and open.
 
 ## Data Notes
 
-- All data was scraped from the public Alignment Forum API
-- Embeddings were generated **locally** using `sentence-transformers` (no OpenAI API)
-- Cluster names were generated **locally** from top tags and titles (no LLM API)
+- All data was scraped from the public Alignment Forum API. The snapshot's newest post is from 2026-03-10.
+- Embeddings were generated **locally** with `sentence-transformers`
+- Cluster names and the 38 edge labels were generated with the **OpenAI API** from each cluster's top-scoring titles. The LLM gave several clusters the same name (for example, eight are called "Interpretability (ML & AI)"). The map tells them apart by adding each cluster's most common distinguishing tag, e.g. "Interpretability (ML & AI) · Superposition"
 - The `.npy` embedding files (~16MB) are gitignored — only the processed JSONs are in the repo
-- Edge threshold of 0.75 cosine similarity was chosen to balance signal (meaningful connections) with density (not overwhelming the graph)
+- The 0.75 cosine-similarity edge threshold balances signal (meaningful connections) against density (not overwhelming the graph). Edges ignore cluster boundaries. At ≥ 0.75 there are more similar pairs *across* clusters (6,476) than within them (5,665), so a within-cluster-only graph would hide most of the connections.
 
 ---
 

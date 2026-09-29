@@ -18,7 +18,7 @@ Open [http://localhost:8080](http://localhost:8080) in a modern browser (Chrome/
 
 ## What You're Looking At
 
-Each **glowing sphere** is a post from the [AI Alignment Forum](https://www.alignmentforum.org). Posts are grouped into **98 research clusters** — each cluster gets a distinct color from a bioluminescent palette (teals, violets, blues, ambers). Larger spheres = higher-scoring posts. The thin **colored lines** connecting spheres are similarity edges — posts whose embeddings are within a 0.75 cosine similarity threshold.
+Each **glowing sphere** is a post from the [AI Alignment Forum](https://www.alignmentforum.org). Posts are grouped into **98 research clusters** — each cluster gets a distinct color from a bioluminescent palette (teals, violets, blues, ambers). Larger spheres = higher-scoring posts. The thin **colored lines** are similarity edges. Each post links to its 5 most similar posts that have a cosine similarity of at least 0.75, and popular posts collect more. Edges can cross clusters; those fade from one cluster's color to the other's. When a filter hides a post, its edges are hidden too.
 
 The small **orange dots** flowing along edges are impulse particles — a visual heartbeat showing the connective tissue of the knowledge graph.
 
@@ -31,7 +31,7 @@ The small **orange dots** flowing along edges are impulse particles — a visual
 | **Rotate** | Click + drag |
 | **Zoom** | Scroll wheel (or pinch) |
 | **Pan** | Right-click + drag |
-| **Reset view** | Double-click empty space, then zoom out |
+| **Reset view** | Double-click empty space |
 
 The camera has smooth damping — it glides to a stop rather than snapping. Minimum zoom is close enough to read individual nodes; maximum zoom captures the full graph.
 
@@ -58,7 +58,7 @@ Nodes are pulled toward their cluster centroids proportional to cluster size. La
 ### 3. Archipelago
 > *"What are the isolated frontiers?"*
 
-Clusters are exploded apart into separate islands using golden-angle separation. Each cluster becomes its own floating archipelago with clear visual separation.
+Clusters are exploded apart into separate islands using golden-angle separation. Each cluster becomes its own floating archipelago with clear visual separation. Edges between clusters fade out in this view. Otherwise they would stretch across the whole screen, and they return when you switch views.
 
 **Use when:** You want to see the distinct research communities in isolation. This is the best view for counting clusters, comparing their sizes at a glance, and identifying niche research areas.
 
@@ -90,7 +90,7 @@ Move your mouse over any node to see a **glassmorphism tooltip** showing:
 - **Cluster label** (color-coded badge)
 
 ### Click
-Click any node to **open the original post** on the Alignment Forum in a new tab.
+Click any node to **open the original post** on the Alignment Forum in a new tab. Dragging to rotate never opens a post, and nothing behind the side panels can be hovered or clicked.
 
 ---
 
@@ -98,7 +98,8 @@ Click any node to **open the original post** on the Alignment Forum in a new tab
 
 The search bar at the top center accepts any text query. As you type:
 - **Matching posts** (by title, author, or tag) are highlighted in white
-- **Non-matching posts** are dimmed to near-invisible
+- **Non-matching posts** are dimmed to dark grey, so the overall shape stays visible, and can't be hovered. Only edges between two matching posts stay visible.
+- Search only dims posts. Posts already hidden by other filters stay hidden.
 - Clear the search field to restore all posts
 
 **Try searching:** `corrigibility`, `RLHF`, `Eliezer`, `deceptive alignment`, `interpretability`
@@ -120,8 +121,8 @@ Filters out posts below a score threshold. Drag right to show only high-scoring 
 
 **Example:** Set to 50+ to see only the most upvoted posts — the "greatest hits" of alignment research.
 
-### Pulse Recent (30d)
-Toggle this checkbox to make posts from the last 30 days **pulse/throb** with a breathing animation. Useful for spotting what's new.
+### Pulse Newest (30d)
+Toggle this checkbox to make the **newest posts in the dataset pulse** with a breathing animation. These are posts from the 30 days before the most recent post, not before today. The data is a snapshot that ends on 2026-03-10.
 
 ---
 
@@ -145,7 +146,10 @@ The left sidebar shows all **98 research clusters** sorted by post count (larges
 - **Sparkline** — an SVG line chart showing posting activity over time (months)
 
 ### Click to Isolate
-Click any cluster → all other clusters' nodes become invisible, and the camera **smoothly zooms** to that cluster's centroid. Click the same cluster again to **de-isolate** and show everything.
+Click any cluster → all other clusters' nodes become invisible, along with every edge that touches them (including bridges out of the cluster), and the camera **flies in** to frame that cluster in the current topology. Click the same cluster again to **de-isolate** and show everything. Double-click empty space to fly back to the starting view.
+
+### Duplicate Names
+The cluster names came from an LLM, which gave some clusters the same name. For example, eight are called "Interpretability (ML & AI)". The map adds each one's most common distinguishing tag, such as `[Interpretability (ML & AI) · Superposition]`.
 
 ### Filter Clusters
 Type in the "Filter clusters..." input at the top to narrow the list by name.
@@ -162,8 +166,8 @@ Click the **◀** arrow to collapse the panel for a wider viewport. A **▶ Clus
 2. Switch to **Archipelago** to see the distinct islands
 3. Hover over nodes in each island to understand what they are
 
-### 2. "What's hot right now?"
-1. Enable **Pulse Recent (30d)** in the filter panel
+### 2. "What was hot most recently?"
+1. Enable **Pulse Newest (30d)** in the filter panel
 2. Set **Min Score** to 10+
 3. Watch which clusters have pulsing nodes
 
@@ -189,11 +193,12 @@ Click the **◀** arrow to collapse the panel for a wider viewport. A **▶ Clus
 | Metric | Value |
 |---|---|
 | Total posts | 3,900 |
-| Similarity edges | 3,410 (threshold ≥ 0.75) |
+| Similarity edges | 4,595 (top-5 neighbours, threshold ≥ 0.75; 1,290 cross-cluster) |
 | Research clusters | 98 |
 | Unique authors | 647 |
-| Date range | 2009 – 2025 |
-| Embedding model | all-MiniLM-L6-v2 (768d) |
+| Date range | July 2009 – March 2026 |
+| Embedding model | all-mpnet-base-v2 (768d) |
+| Cluster names | OpenAI gpt-4o-mini |
 | Clustering | UMAP 50d → HDBSCAN |
 | Visualization | UMAP 3d → Three.js r160 |
 

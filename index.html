@@ -298,7 +298,7 @@
   <div class="filter-section">
     <div class="toggle-row">
       <input type="checkbox" id="pulse-toggle">
-      <label for="pulse-toggle" style="text-transform:none; color:#aaa; cursor:pointer;">Pulse recent (30d)</label>
+      <label for="pulse-toggle" style="text-transform:none; color:#aaa; cursor:pointer;" title="Posts from the 30 days before the newest post in the dataset">Pulse newest (30d)</label>
     </div>
   </div>
 </div>
@@ -381,9 +381,21 @@ let impulseParticles, impulseData = [];
 let clusterColors = {};
 let currentTopo = 'loom';
 let topoPositions = {};
-let raycaster, mouse, hoveredIndex = -1;
+let raycaster, mouse;
 let sortedDates = [];
+let livePos;              // current node positions (mid-transition during a topology switch)
+let nodeState;            // per node: 0 = hidden by filters, 1 = dimmed (search miss), 2 = shown
+let baseSizes;            // per node sphere size derived from score
+let isRecent, recentIdx = [];
+let edgePairs = [];       // [srcIdx, tgtIdx] for every edge whose endpoints exist
+const bridgeFade = { alpha: 1 }; // opacity of cross-cluster edges; faded out in Archipelago, where they'd span the whole view
+let topoTween = null;
 const SCALE = 2.0;
+const THIRTY_DAYS = 30*24*60*60*1000;
+const HOME_CAMERA = new THREE.Vector3(0, 0, 20);
+const DIM_COLOR = new THREE.Color(0x111111);
+const HIGHLIGHT_COLOR = new THREE.Color(0xffffff);
+const _dummy = new THREE.Object3D();
 
 // ---------- BIOLUMINESCENT PALETTE ----------
 const PALETTE_BASES = [
@@ -433,11 +445,54 @@ async function loadData() {
   edges = await edgeResp.json();
   console.log(`Phase 4: Data loaded — ${edges.length} edges`);
 
-  posts.forEach((p, i) => { p._idx = i; postMap[p.id] = p; });
+  posts.forEach((p, i) => {
+    p._idx = i;
+    postMap[p.id] = p;
+    p._time = p.date ? new Date(p.date).getTime() : NaN;
+    p._year = isNaN(p._time) ? 2009 : new Date(p._time).getFullYear();
+  });
+  disambiguateClusterLabels();
   const clusterIds = [...new Set(posts.map(p => p.cluster_id))].sort((a,b) => a-b);
   clusterIds.forEach(cid => { clusterColors[cid] = generateClusterColor(cid); });
-  sortedDates = posts.map(p => new Date(p.date).getTime()).filter(d => !isNaN(d)).sort((a,b) => a-b);
+  sortedDates = posts.map(p => p._time).filter(d => !isNaN(d)).sort((a,b) => a-b);
+
+  edges.forEach(e => {
+    const src = postMap[e.source_id], tgt = postMap[e.target_id];
+    if (src && tgt) edgePairs.push([src._idx, tgt._idx]);
+  });
+
+  // "Recent" is relative to the newest post in the dataset, not today — the scrape is a snapshot
+  const newest = sortedDates[sortedDates.length-1];
+  isRecent = new Uint8Array(posts.length);
+  posts.forEach((p, i) => { if (newest - p._time < THIRTY_DAYS) { isRecent[i] = 1; recentIdx.push(i); } });
   setLoadPhase('Building scene...');
+}
+
+// Several clusters share an LLM-generated name (e.g. 8 × "Interpretability (ML & AI)").
+// Suffix each duplicate with its most frequent tag that isn't already in the name.
+function disambiguateClusterLabels() {
+  const clusters = {};
+  posts.forEach(p => {
+    p.cluster_label = (p.cluster_label || `Cluster ${p.cluster_id}`).trim();
+    const c = clusters[p.cluster_id] ||= { id: p.cluster_id, label: p.cluster_label, count: 0, tags: {} };
+    c.count++;
+    (p.tags||[]).forEach(t => { t = t.replace(/\s+/g, ' ').trim(); c.tags[t] = (c.tags[t]||0) + 1; });
+  });
+  const byLabel = {};
+  Object.values(clusters).forEach(c => (byLabel[c.label] ||= []).push(c));
+  const finalLabel = {};
+  Object.values(byLabel).forEach(group => {
+    if (group.length === 1) { finalLabel[group[0].id] = group[0].label; return; }
+    const used = new Set();
+    group.sort((a,b) => b.count - a.count).forEach((c, rank) => {
+      const base = c.label.toLowerCase();
+      const tag = Object.entries(c.tags).sort((a,b) => b[1]-a[1]).map(([t]) => t)
+        .find(t => t !== 'AI' && !base.includes(t.toLowerCase()) && !used.has(t));
+      if (tag) used.add(tag);
+      finalLabel[c.id] = tag ? `${c.label} · ${tag}` : `${c.label} #${rank+1}`;
+    });
+  });
+  posts.forEach(p => { p.cluster_label = finalLabel[p.cluster_id]; });
 }
 
 // ---------- SCENE SETUP ----------
@@ -563,24 +618,39 @@ function computeTopoPositions() {
 }
 
 // ---------- NODES ----------
+function nodeScale(i, time) {
+  if (nodeState[i] === 0) return 0;
+  let s = baseSizes[i];
+  if (activeFilters.pulse && isRecent[i]) s *= 1 + Math.sin(time*3+i)*0.3;
+  return s;
+}
+
+function writeNodeMatrix(i, scale) {
+  _dummy.position.set(livePos[i*3], livePos[i*3+1], livePos[i*3+2]);
+  _dummy.scale.setScalar(scale);
+  _dummy.updateMatrix();
+  nodeMesh.setMatrixAt(i, _dummy.matrix);
+}
+
+function refreshNodeMatrices() {
+  const time = performance.now()*0.001;
+  for (let i = 0; i < posts.length; i++) writeNodeMatrix(i, nodeScale(i, time));
+  nodeMesh.instanceMatrix.needsUpdate = true;
+}
+
 function createNodes() {
   setLoadPhase('Creating nodes...');
   const geo = new THREE.IcosahedronGeometry(1, 2);
   const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true });
   nodeMesh = new THREE.InstancedMesh(geo, mat, posts.length);
   nodeMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  
-  const dummy = new THREE.Object3D();
-  posts.forEach((p, i) => {
-    const pos = topoPositions.loom;
-    dummy.position.set(pos[i*3], pos[i*3+1], pos[i*3+2]);
-    const size = Math.max(0.03, Math.log(Math.abs(p.score)+1)*0.04);
-    dummy.scale.setScalar(size);
-    dummy.updateMatrix();
-    nodeMesh.setMatrixAt(i, dummy.matrix);
-    nodeMesh.setColorAt(i, clusterColors[p.cluster_id] || new THREE.Color(0xffffff));
-  });
-  nodeMesh.instanceMatrix.needsUpdate = true;
+  nodeMesh.frustumCulled = false; // layouts change extent; a cached bounding sphere would cull wrongly
+
+  livePos = Float32Array.from(topoPositions.loom);
+  nodeState = new Uint8Array(posts.length).fill(2);
+  baseSizes = posts.map(p => Math.max(0.03, Math.log(Math.abs(p.score)+1)*0.04));
+  posts.forEach((p, i) => nodeMesh.setColorAt(i, clusterColors[p.cluster_id] || HIGHLIGHT_COLOR));
+  refreshNodeMatrices();
   nodeMesh.instanceColor.needsUpdate = true;
   scene.add(nodeMesh);
 }
@@ -588,52 +658,77 @@ function createNodes() {
 // ---------- EDGES ----------
 function createEdges() {
   setLoadPhase('Creating edges...');
-  const positions = [], colors = [];
-  edges.forEach(e => {
-    const src = postMap[e.source_id], tgt = postMap[e.target_id];
-    if (!src||!tgt) return;
-    const si=src._idx, ti=tgt._idx, pos=topoPositions.loom;
-    positions.push(pos[si*3],pos[si*3+1],pos[si*3+2], pos[ti*3],pos[ti*3+1],pos[ti*3+2]);
-    const cc = clusterColors[src.cluster_id] || new THREE.Color(1,1,1);
-    colors.push(cc.r,cc.g,cc.b, cc.r,cc.g,cc.b);
+  const positions = new Float32Array(edgePairs.length*6);
+  const colors = new Float32Array(edgePairs.length*8); // RGBA per vertex; alpha hides filtered edges
+  // Each end takes its own cluster's color, so edges bridging two clusters show as a gradient
+  edgePairs.forEach(([si, ti], k) => {
+    const sc = clusterColors[posts[si].cluster_id] || HIGHLIGHT_COLOR;
+    const tc = clusterColors[posts[ti].cluster_id] || HIGHLIGHT_COLOR;
+    colors.set([sc.r,sc.g,sc.b,1, tc.r,tc.g,tc.b,1], k*8);
   });
   const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 4));
   const mat = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.28 });
   edgeLines = new THREE.LineSegments(geo, mat);
+  edgeLines.frustumCulled = false;
   scene.add(edgeLines);
+  updateEdgePositions();
+}
+
+function updateEdgePositions() {
+  if (!edgeLines) return;
+  const posAttr = edgeLines.geometry.attributes.position;
+  const arr = posAttr.array;
+  edgePairs.forEach(([si, ti], k) => {
+    for (let ax=0; ax<3; ax++) { arr[k*6+ax] = livePos[si*3+ax]; arr[k*6+3+ax] = livePos[ti*3+ax]; }
+  });
+  posAttr.needsUpdate = true;
+}
+
+// An edge (and its impulse particle) shows only when both endpoints are fully shown
+function updateEdgeVisibility() {
+  const edgeShown = ([si, ti]) => {
+    if (nodeState[si] !== 2 || nodeState[ti] !== 2) return 0;
+    return posts[si].cluster_id === posts[ti].cluster_id ? 1 : bridgeFade.alpha;
+  };
+  const col = edgeLines.geometry.attributes.color;
+  edgePairs.forEach((pair, k) => { col.array[k*8+3] = col.array[k*8+7] = edgeShown(pair); });
+  col.needsUpdate = true;
+
+  const pCol = impulseParticles.geometry.attributes.color;
+  impulseData.forEach((d, k) => { pCol.array[k*4+3] = edgeShown([d.srcIdx, d.tgtIdx]); });
+  pCol.needsUpdate = true;
 }
 
 // ---------- IMPULSE PARTICLES ----------
 function createImpulseParticles() {
-  const count = Math.min(edges.length, 500);
-  const geo = new THREE.BufferGeometry();
+  const count = Math.min(edgePairs.length, 500);
   const positions = new Float32Array(count * 3);
+  const colors = new Float32Array(count * 4).fill(1);
   impulseData = [];
   for (let i = 0; i < count; i++) {
-    const e = edges[i];
-    const src = postMap[e.source_id], tgt = postMap[e.target_id];
-    if (!src||!tgt) continue;
-    impulseData.push({ srcIdx:src._idx, tgtIdx:tgt._idx, progress:Math.random(), speed:0.002+Math.random()*0.005, idx:i });
+    // Sample evenly across the edge list — it is sorted by cluster, so a prefix would cover only the first few clusters
+    const [si, ti] = edgePairs[Math.floor(i * edgePairs.length / count)];
+    impulseData.push({ srcIdx:si, tgtIdx:ti, progress:Math.random(), speed:0.002+Math.random()*0.005 });
   }
+  const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  const mat = new THREE.PointsMaterial({ color: 0xff9500, size: 0.08, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending });
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 4));
+  const mat = new THREE.PointsMaterial({ color: 0xff9500, vertexColors: true, size: 0.08, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending });
   impulseParticles = new THREE.Points(geo, mat);
+  impulseParticles.frustumCulled = false;
   scene.add(impulseParticles);
 }
 
 function updateImpulseParticles() {
   if (!impulseParticles||!impulseData.length) return;
   const posAttr = impulseParticles.geometry.attributes.position;
-  const tp = topoPositions[currentTopo];
-  impulseData.forEach(d => {
+  impulseData.forEach((d, k) => {
     d.progress += d.speed;
     if (d.progress > 1) d.progress -= 1;
     const si=d.srcIdx, ti=d.tgtIdx, t=d.progress;
-    posAttr.array[d.idx*3]   = tp[si*3]*(1-t)   + tp[ti*3]*t;
-    posAttr.array[d.idx*3+1] = tp[si*3+1]*(1-t) + tp[ti*3+1]*t;
-    posAttr.array[d.idx*3+2] = tp[si*3+2]*(1-t) + tp[ti*3+2]*t;
+    for (let ax=0; ax<3; ax++) posAttr.array[k*3+ax] = livePos[si*3+ax]*(1-t) + livePos[ti*3+ax]*t;
   });
   posAttr.needsUpdate = true;
 }
@@ -641,149 +736,113 @@ function updateImpulseParticles() {
 // ---------- TOPOLOGY SWITCHING ----------
 function switchTopology(topoName) {
   if (topoName === currentTopo) return;
-  currentTopo = topoName;
-  document.querySelectorAll('.topo-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.topo === topoName));
-  
   const targetPos = topoPositions[topoName];
   if (!targetPos) return;
-  
-  const dummy = new THREE.Object3D();
-  const startPositions = [];
-  for (let i = 0; i < posts.length; i++) {
-    const m = new THREE.Matrix4();
-    nodeMesh.getMatrixAt(i, m);
-    const p = new THREE.Vector3();
-    p.setFromMatrixPosition(m);
-    startPositions.push(p.x, p.y, p.z);
-  }
-  
+  currentTopo = topoName;
+  document.querySelectorAll('.topo-btn').forEach(btn => btn.classList.toggle('active', btn.dataset.topo === topoName));
+
+  if (topoTween) topoTween.kill(); // start from wherever an interrupted transition left off
+  gsap.to(bridgeFade, { alpha: topoName === 'archipelago' ? 0 : 1, duration: 1, overwrite: true, onUpdate: updateEdgeVisibility });
+  const startPos = livePos.slice();
   const animObj = { t: 0 };
-  gsap.to(animObj, {
+  topoTween = gsap.to(animObj, {
     t: 1, duration: 2, ease: "power2.inOut",
     onUpdate: () => {
       const t = animObj.t;
-      for (let i = 0; i < posts.length; i++) {
-        const sx=startPositions[i*3], sy=startPositions[i*3+1], sz=startPositions[i*3+2];
-        const tx=targetPos[i*3], ty=targetPos[i*3+1], tz=targetPos[i*3+2];
-        const m = new THREE.Matrix4();
-        nodeMesh.getMatrixAt(i, m);
-        const scale = new THREE.Vector3();
-        scale.setFromMatrixScale(m);
-        dummy.position.set(sx+(tx-sx)*t, sy+(ty-sy)*t, sz+(tz-sz)*t);
-        dummy.scale.copy(scale);
-        dummy.updateMatrix();
-        nodeMesh.setMatrixAt(i, dummy.matrix);
-      }
-      nodeMesh.instanceMatrix.needsUpdate = true;
-      updateEdgePositions(t, startPositions, targetPos);
+      for (let k = 0; k < livePos.length; k++) livePos[k] = startPos[k] + (targetPos[k]-startPos[k])*t;
+      refreshNodeMatrices();
+      updateEdgePositions();
+    },
+    onComplete: () => {
+      topoTween = null;
+      nodeMesh.computeBoundingSphere(); // raycasting tests this sphere first; refresh it for the new layout
     }
   });
-}
-
-function updateEdgePositions(t, startPos, targetPos) {
-  if (!edgeLines) return;
-  const posAttr = edgeLines.geometry.attributes.position;
-  let vi = 0;
-  edges.forEach(e => {
-    const src = postMap[e.source_id], tgt = postMap[e.target_id];
-    if (!src||!tgt) return;
-    const si=src._idx, ti=tgt._idx;
-    for (let ax=0; ax<3; ax++) { posAttr.array[vi]=startPos[si*3+ax]+(targetPos[si*3+ax]-startPos[si*3+ax])*t; vi++; }
-    for (let ax=0; ax<3; ax++) { posAttr.array[vi]=startPos[ti*3+ax]+(targetPos[ti*3+ax]-startPos[ti*3+ax])*t; vi++; }
-  });
-  posAttr.needsUpdate = true;
 }
 
 // ---------- FILTERING ----------
 let activeFilters = { search:'', clusters:null, dateFrom:2009, dateTo:2026, minScore:-5, timeline:1.0, pulse:false };
 
 function applyFilters() {
-  const dummy = new THREE.Object3D();
-  const now = Date.now();
-  const thirtyDays = 30*24*60*60*1000;
-  const time = performance.now()*0.001;
-  
+  const q = activeFilters.search.trim().toLowerCase();
+  const cutoff = activeFilters.timeline < 1
+    ? sortedDates[Math.floor(activeFilters.timeline*(sortedDates.length-1))]
+    : Infinity;
+
   posts.forEach((p, i) => {
     let visible = true;
-    if (activeFilters.search) {
-      const q = activeFilters.search.toLowerCase();
-      visible = (p.title||'').toLowerCase().includes(q) || (p.author||'').toLowerCase().includes(q) || (p.tags||[]).some(t=>t.toLowerCase().includes(q));
-    }
     if (activeFilters.clusters && activeFilters.clusters.size > 0 && !activeFilters.clusters.has(p.cluster_id)) visible = false;
-    const pYear = p.date ? new Date(p.date).getFullYear() : 2009;
-    if (pYear < activeFilters.dateFrom || pYear > activeFilters.dateTo) visible = false;
+    if (p._year < activeFilters.dateFrom || p._year > activeFilters.dateTo) visible = false;
     if (p.score < activeFilters.minScore) visible = false;
-    if (activeFilters.timeline < 1 && p.date) {
-      const pTime = new Date(p.date).getTime();
-      const cutoff = sortedDates[Math.floor(activeFilters.timeline*(sortedDates.length-1))]||Infinity;
-      if (pTime > cutoff) visible = false;
-    }
-    
-    const m = new THREE.Matrix4();
-    nodeMesh.getMatrixAt(i, m);
-    const pos = new THREE.Vector3();
-    pos.setFromMatrixPosition(m);
-    
-    let size = Math.max(0.03, Math.log(Math.abs(p.score)+1)*0.04);
-    if (activeFilters.pulse && p.date) {
-      if (now - new Date(p.date).getTime() < thirtyDays) size *= 1 + Math.sin(time*3+i)*0.3;
-    }
-    if (!visible) size = 0;
-    
-    dummy.position.copy(pos);
-    dummy.scale.setScalar(size);
-    dummy.updateMatrix();
-    nodeMesh.setMatrixAt(i, dummy.matrix);
-    
-    if (activeFilters.search && visible) nodeMesh.setColorAt(i, new THREE.Color(0xffffff));
-    else if (activeFilters.search && !visible) nodeMesh.setColorAt(i, new THREE.Color(0x111111));
-    else nodeMesh.setColorAt(i, clusterColors[p.cluster_id]||new THREE.Color(0xffffff));
+    if (p._time > cutoff) visible = false;
+
+    // Search dims non-matches rather than hiding them, so the surrounding shape stays readable
+    const matches = !q || (p.title||'').toLowerCase().includes(q) || (p.author||'').toLowerCase().includes(q) || (p.tags||[]).some(t=>t.toLowerCase().includes(q));
+    nodeState[i] = !visible ? 0 : matches ? 2 : 1;
+
+    if (q) nodeMesh.setColorAt(i, matches ? HIGHLIGHT_COLOR : DIM_COLOR);
+    else nodeMesh.setColorAt(i, clusterColors[p.cluster_id] || HIGHLIGHT_COLOR);
   });
-  nodeMesh.instanceMatrix.needsUpdate = true;
-  if (nodeMesh.instanceColor) nodeMesh.instanceColor.needsUpdate = true;
+  refreshNodeMatrices();
+  nodeMesh.instanceColor.needsUpdate = true;
+  updateEdgeVisibility();
 }
 
 // ---------- INTERACTION ----------
-function onMouseMove(e) {
+// Only pick when the pointer is over the canvas itself, never through the UI panels on top of it
+function pickNode(e) {
+  if (e.target !== renderer.domElement) return -1;
   mouse.x = (e.clientX/window.innerWidth)*2 - 1;
   mouse.y = -(e.clientY/window.innerHeight)*2 + 1;
   raycaster.setFromCamera(mouse, camera);
-  const intersects = raycaster.intersectObject(nodeMesh);
-  const tooltip = document.getElementById('tooltip');
-  
-  if (intersects.length > 0) {
-    const idx = intersects[0].instanceId;
-    if (idx !== undefined && idx < posts.length) {
-      hoveredIndex = idx;
-      const p = posts[idx];
-      const cc = clusterColors[p.cluster_id];
-      const bc = cc ? `rgb(${Math.round(cc.r*255)},${Math.round(cc.g*255)},${Math.round(cc.b*255)})` : '#fff';
-      tooltip.style.display = 'block';
-      tooltip.style.left = (e.clientX+16)+'px';
-      tooltip.style.top = (e.clientY-10)+'px';
-      tooltip.style.borderColor = bc;
-      tooltip.querySelector('.tt-title').textContent = p.title;
-      tooltip.querySelector('.tt-author').textContent = '↳ ' + p.author;
-      tooltip.querySelector('.tt-date').textContent = p.date ? new Date(p.date).toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'}) : '';
-      tooltip.querySelector('.tt-score').textContent = '⬆ ' + p.score + ' · ' + (p.commentCount||0) + ' comments · ' + (p.wordCount||0) + ' words';
-      tooltip.querySelector('.tt-tags').textContent = (p.tags||[]).join(' · ');
-      const clEl = tooltip.querySelector('.tt-cluster');
-      clEl.textContent = '[' + p.cluster_label + ']';
-      clEl.style.background = bc; clEl.style.color = '#000';
-      document.body.style.cursor = 'pointer';
-      return;
-    }
-  }
-  hoveredIndex = -1;
-  tooltip.style.display = 'none';
-  document.body.style.cursor = 'default';
+  const hit = raycaster.intersectObject(nodeMesh).find(h => h.instanceId !== undefined && nodeState[h.instanceId] === 2);
+  return hit ? hit.instanceId : -1;
 }
 
-function onClick() {
-  if (hoveredIndex >= 0 && hoveredIndex < posts.length) {
-    const p = posts[hoveredIndex];
-    if (p.url) window.open(p.url, '_blank');
+function onMouseMove(e) {
+  const tooltip = document.getElementById('tooltip');
+  const idx = pickNode(e);
+  if (idx < 0) {
+    tooltip.style.display = 'none';
+    document.body.style.cursor = 'default';
+    return;
   }
+  const p = posts[idx];
+  const cc = clusterColors[p.cluster_id];
+  const bc = cc ? `rgb(${Math.round(cc.r*255)},${Math.round(cc.g*255)},${Math.round(cc.b*255)})` : '#fff';
+  tooltip.style.display = 'block';
+  tooltip.style.left = (e.clientX+16)+'px';
+  tooltip.style.top = (e.clientY-10)+'px';
+  tooltip.style.borderColor = bc;
+  tooltip.querySelector('.tt-title').textContent = p.title;
+  tooltip.querySelector('.tt-author').textContent = '↳ ' + p.author;
+  tooltip.querySelector('.tt-date').textContent = p.date ? new Date(p.date).toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'}) : '';
+  tooltip.querySelector('.tt-score').textContent = '⬆ ' + p.score + ' · ' + (p.commentCount||0) + ' comments · ' + (p.wordCount||0) + ' words';
+  tooltip.querySelector('.tt-tags').textContent = (p.tags||[]).join(' · ');
+  const clEl = tooltip.querySelector('.tt-cluster');
+  clEl.textContent = '[' + p.cluster_label + ']';
+  clEl.style.background = bc; clEl.style.color = '#000';
+  document.body.style.cursor = 'pointer';
+}
+
+let pointerDownAt = null;
+function onPointerDown(e) { pointerDownAt = { x: e.clientX, y: e.clientY }; }
+
+function onClick(e) {
+  // Ignore the click that ends an orbit/pan drag
+  if (pointerDownAt && Math.hypot(e.clientX-pointerDownAt.x, e.clientY-pointerDownAt.y) > 5) return;
+  const idx = pickNode(e);
+  if (idx >= 0 && posts[idx].url) window.open(posts[idx].url, '_blank', 'noopener');
+}
+
+function flyTo(target, cameraPos) {
+  gsap.to(controls.target, { x:target.x, y:target.y, z:target.z, duration:1.5, ease:'power2.inOut' });
+  gsap.to(camera.position, { x:cameraPos.x, y:cameraPos.y, z:cameraPos.z, duration:1.5, ease:'power2.inOut' });
+}
+
+function onDoubleClick(e) {
+  if (pickNode(e) >= 0) return;
+  flyTo(new THREE.Vector3(0, 0, 0), HOME_CAMERA);
 }
 
 // ---------- UI BINDINGS ----------
@@ -830,10 +889,12 @@ function bindUI() {
     }
     applyFilters();
   });
-  document.getElementById('pulse-toggle').addEventListener('change', e => { activeFilters.pulse = e.target.checked; });
+  document.getElementById('pulse-toggle').addEventListener('change', e => { activeFilters.pulse = e.target.checked; refreshNodeMatrices(); });
   
   window.addEventListener('mousemove', onMouseMove);
-  window.addEventListener('click', onClick);
+  renderer.domElement.addEventListener('pointerdown', onPointerDown);
+  renderer.domElement.addEventListener('click', onClick);
+  renderer.domElement.addEventListener('dblclick', onDoubleClick);
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth/window.innerHeight;
     camera.updateProjectionMatrix();
@@ -917,13 +978,19 @@ function buildClusterPanel() {
         activeFilters.clusters = new Set([cid]);
         applyFilters();
 
-        // Zoom camera toward cluster centroid
+        // Fly to the cluster: aim at its centroid and move in until it fills the view.
+        // Use the current topology's final layout, not mid-transition positions.
         const cp = posts.filter(p => p.cluster_id === cid);
         const tp = topoPositions[currentTopo];
-        let cx=0,cy=0,cz=0;
-        cp.forEach(p => { cx+=tp[p._idx*3]; cy+=tp[p._idx*3+1]; cz+=tp[p._idx*3+2]; });
-        cx/=cp.length; cy/=cp.length; cz/=cp.length;
-        gsap.to(controls.target, { x:cx, y:cy, z:cz, duration:1.5, ease:'power2.inOut' });
+        const centroid = new THREE.Vector3();
+        cp.forEach(p => centroid.add(new THREE.Vector3(tp[p._idx*3], tp[p._idx*3+1], tp[p._idx*3+2])));
+        centroid.divideScalar(cp.length);
+        // 80th-percentile spread: a few semantic outliers would otherwise push the camera far back
+        const dists = cp.map(p => centroid.distanceTo(new THREE.Vector3(tp[p._idx*3], tp[p._idx*3+1], tp[p._idx*3+2]))).sort((a,b) => a-b);
+        const radius = dists[Math.floor((dists.length-1)*0.8)];
+        const dist = THREE.MathUtils.clamp(radius / Math.tan(THREE.MathUtils.degToRad(camera.fov/2)) * 4, 5, 40);
+        const viewDir = camera.position.clone().sub(controls.target).normalize();
+        flyTo(centroid, centroid.clone().addScaledVector(viewDir, dist));
       }
     });
 
@@ -954,7 +1021,11 @@ function buildClusterPanel() {
 function animate() {
   requestAnimationFrame(animate);
   controls.update();
-  if (activeFilters.pulse) applyFilters();
+  if (activeFilters.pulse && recentIdx.length && !topoTween) {
+    const time = performance.now()*0.001;
+    recentIdx.forEach(i => writeNodeMatrix(i, nodeScale(i, time)));
+    nodeMesh.instanceMatrix.needsUpdate = true;
+  }
   updateImpulseParticles();
   if (starField) { starField.rotation.y+=0.00005; starField.rotation.x+=0.00002; }
   composer.render();
