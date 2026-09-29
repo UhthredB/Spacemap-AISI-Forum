@@ -27,8 +27,13 @@ for cid, indices in sorted(cluster_posts.items()):
         )
         name = r.choices[0].message.content.strip()
     except Exception as e:
-        name = 'Cluster ' + str(cmd)
+        name = 'Cluster ' + str(cid)
         print('  Error: ' + str(e))
+    # The LLM often returns the same generic name for neighbouring clusters; keep names unique
+    base, n = name, 2
+    while name in cluster_names.values():
+        name = base + ' ' + str(n)
+        n += 1
     cluster_names[cid] = name
     print('  ' + str(cid) + ': ' + name + ' (' + str(len(indices)) + ' posts)')
 
@@ -60,5 +65,5 @@ for i, post in enumerate(posts):
 Path('af_posts_embedded.json').write_text(json.dumps(enriched, indent=2, ensure_ascii=False))
 print('\nPhase 2 complete!')
 print('Posts: ' + str(len(enriched)))
-print('Clusters: 90')
+print('Clusters: ' + str(len(cluster_names)))
 print('Outputs: af_posts_embedded.json, cluster_names.json')

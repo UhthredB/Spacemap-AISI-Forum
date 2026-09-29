@@ -28,10 +28,11 @@ print("Embeddings saved: shape " + str(embeddings.shape))
 print("Phase 2 step 4: Running UMAP 3D projection...")
 reducer = umap.UMAP(n_components=3, metric="cosine", n_neighbors=15, min_dist=0.1, random_state=42)
 embeddings_3d = reducer.fit_transform(embeddings)
+np.save("af_embeddings_3d.npy", embeddings_3d)  # needed by recluster.py and name_clusters.py
 print("UMAP done. Shape: " + str(embeddings_3d.shape))
 
 print("Phase 2 step 5: Running HDBSCAN clustering...")
-clusterer = hdbscan.HDBSCAN(min_cluster_size=15, metric="emclidean", cluster_selection_method="eom")
+clusterer = hdbscan.HDBSCAN(min_cluster_size=15, metric="euclidean", cluster_selection_method="eom")
 labels = clusterer.fit_predict(embeddings)
 n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
 print("Clusters found: " + str(n_clusters))
@@ -44,7 +45,7 @@ if -1 in labels:
     core_embeddings = embeddings[core_mask]
     core_labels = labels[core_mask]
     noise_embeddings = embeddings[noise_mask]
-    nearest = pairwise_distances_argmin(noise_embeddings, core_embeddings)[0]
+    nearest = pairwise_distances_argmin(noise_embeddings, core_embeddings)
     labels[noise_mask] = core_labels[nearest]
     print("Noise points reassigned.")
 
